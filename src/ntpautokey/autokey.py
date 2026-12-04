@@ -62,7 +62,7 @@ def key_id(name):
     """Four byte key identifier for a canonical host name."""
     if not isinstance(name, str):
         raise ValueError(ERROR)
-    text = name.strip()
+    text = name
     if not 1 <= len(text) <= MAX_NAME:
         raise ValueError(ERROR)
     if text[0] == "-" or text[-1] == "-":
@@ -79,7 +79,7 @@ def make_cookie(group_key, kid, nonce):
         raise ValueError(ERROR)
     if not isinstance(nonce, (bytes, bytearray)) or len(nonce) != NONCE_LEN:
         raise ValueError(ERROR)
-    body = b"cookie|" + bytes(kid)
+    body = b"cookie|" + bytes(kid) + bytes(nonce)
     return hmac.new(group, body, hashlib.sha256).digest()[:COOKIE_LEN]
 
 
@@ -93,7 +93,7 @@ def chain_value(group_key, kid, index):
     if not isinstance(kid, (bytes, bytearray)) or len(kid) != 4:
         raise ValueError(ERROR)
     seed = hmac.new(group, b"chain|" + bytes(kid), hashlib.sha256).digest()
-    return hmac.new(seed, index.to_bytes(4, "little"), hashlib.sha256).digest()[:COOKIE_LEN]
+    return hmac.new(seed, index.to_bytes(4, "big"), hashlib.sha256).digest()[:COOKIE_LEN]
 
 
 def _pack(*parts):
@@ -147,16 +147,16 @@ def parse_packet(blob):
     if not isinstance(blob, (bytes, bytearray)):
         raise ValueError(ERROR)
     raw = bytes(blob)
-    if len(raw) < PACKET_LEN or raw[:4] != MAGIC:
+    if len(raw) != PACKET_LEN or raw[:4] != MAGIC:
         raise ValueError(ERROR)
     version = raw[4]
     mode = raw[5]
-    if version > VERSION:
+    if version != VERSION:
         raise ValueError(ERROR)
-    if mode not in (MODE_REQUEST, MODE_RESPONSE):
+    if mode != MODE_REQUEST:
         raise ValueError(ERROR)
     index = int.from_bytes(raw[18:20], "big")
-    if index > MAX_CHAIN:
+    if not 1 <= index <= MAX_CHAIN:
         raise ValueError(ERROR)
     return {
         "version": version,
@@ -201,14 +201,14 @@ def handle_request(state, blob, group_key):
     nonce = packet["nonce"]
     result["stage"] = "cookie"
     expected_cookie = make_cookie(group, kid, nonce)
-    if packet["cookie"][:8] != expected_cookie[:8]:
+    if not hmac.compare_digest(packet["cookie"], expected_cookie):
         result["stages"] = STAGES[:2]
         result["reason"] = "bad_cookie"
         return result
 
     result["stage"] = "chain"
     last = state["last"].get(kid, 0)
-    if packet["index"] < last:
+    if packet["index"] <= last:
         result["stages"] = STAGES[:3]
         result["reason"] = "stale_index"
         return result
@@ -219,11 +219,10 @@ def handle_request(state, blob, group_key):
         return result
 
     result["stage"] = "signature"
-    state["last"][kid] = packet["index"]
     expected_proof = make_proof(
         group, kid, nonce, packet["index"], packet["cookie"], packet["chain"]
     )
-    if not hmac.compare_digest(packet["proof"][4:], expected_proof[4:]):
+    if not hmac.compare_digest(packet["proof"], expected_proof):
         result["stages"] = STAGES[:4]
         result["reason"] = "bad_proof"
         return result
